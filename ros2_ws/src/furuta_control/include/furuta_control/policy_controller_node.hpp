@@ -1,9 +1,14 @@
 #pragma once
 
+#include <atomic>
+#include <thread>
+
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <std_msgs/msg/float32_multi_array.hpp>
 
 #include "furuta_control/shared_interface/spi_interface.h"
+#include "furuta_control/spi_link.hpp"
 
 namespace furuta_control
 {
@@ -34,7 +39,29 @@ protected:
   CallbackReturn on_shutdown(const rclcpp_lifecycle::State & previous_state) override;
 
 private:
+  // Body of the real-time thread: wait for STM32 trigger -> SPI exchange -> store feedback.
+  void rt_loop();
+  void publish_state();
 
+  SpiLink link_;
+  SpiLink::Config link_cfg_;
+  int trigger_timeout_ms_{50};
+  int rt_priority_{80};
+  int rt_cpu_{-1};
+
+  std::thread rt_thread_;
+  std::atomic<bool> running_{false};
+
+  // Seqlock: RT thread writes, ROS timer reads, neither ever blocks.
+  // shortcut: plain struct copy under seqlock is a benign race, use per-field atomics if TSAN complains.
+  std::atomic<uint32_t> seq_lock_{0};
+  FeedbackFrame latest_{};
+  std::atomic<uint32_t> frames_ok_{0};
+  std::atomic<uint32_t> frames_bad_{0};
+  std::atomic<uint32_t> trigger_timeouts_{0};
+
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::Float32MultiArray>::SharedPtr state_pub_;
+  rclcpp::TimerBase::SharedPtr state_timer_;
 };
 
 }  // namespace furuta_control

@@ -29,22 +29,20 @@ find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
 find_library(ONNXRUNTIME_LIBRARY onnxruntime
   HINTS ${ONNXRUNTIME_ROOT}/lib)
 
-if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
-  message(FATAL_ERROR
-    "ONNX Runtime not found. Install it and pass -DONNXRUNTIME_ROOT=<prefix> "
-    "(include dir: '${ONNXRUNTIME_INCLUDE_DIR}', library: '${ONNXRUNTIME_LIBRARY}').")
+# Optional until inference is wired into the node (the SPI link does not need it).
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+  add_library(onnxruntime::onnxruntime SHARED IMPORTED)
+  set_target_properties(onnxruntime::onnxruntime PROPERTIES
+    IMPORTED_LOCATION "${ONNXRUNTIME_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${ONNXRUNTIME_INCLUDE_DIR}")
+else()
+  message(WARNING "ONNX Runtime not found: building without it (SPI link only).")
 endif()
-
-# Wrap the plain library into an imported target so it is linked like any other dependency.
-add_library(onnxruntime::onnxruntime SHARED IMPORTED)
-set_target_properties(onnxruntime::onnxruntime PROPERTIES
-  IMPORTED_LOCATION "${ONNXRUNTIME_LIBRARY}"
-  INTERFACE_INCLUDE_DIRECTORIES "${ONNXRUNTIME_INCLUDE_DIR}")
 
 # ---------------------------------------------------------------------------
 # 2. Library with the node class (reusable by the executable and by tests)
 # ---------------------------------------------------------------------------
-add_library(${PROJECT_NAME}_core src/policy_controller_node.cpp)
+add_library(${PROJECT_NAME}_core src/policy_controller_node.cpp src/spi_link.cpp)
 
 target_include_directories(${PROJECT_NAME}_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -55,7 +53,10 @@ target_include_directories(${PROJECT_NAME}_core PUBLIC
 target_link_libraries(${PROJECT_NAME}_core PUBLIC
   rclcpp::rclcpp
   rclcpp_lifecycle::rclcpp_lifecycle
-  onnxruntime::onnxruntime)
+  ${std_msgs_TARGETS})
+if(TARGET onnxruntime::onnxruntime)
+  target_link_libraries(${PROJECT_NAME}_core PUBLIC onnxruntime::onnxruntime)
+endif()
 
 # ---------------------------------------------------------------------------
 # 3. Executable: only main(), everything else lives in the library
