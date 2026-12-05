@@ -3,8 +3,11 @@
  * @brief Communication protocol definition for Raspberry Pi 5 to STM32 SPI bus.
  * @details This header defines the fixed-size binary frames used for full-duplex
  *          real-time control and state feedback in the rotary inverted pendulum system.
- *          Both frames are packed and padded to 24 bytes (multiple of 4 for 32-bit DMA
- *          alignment). The Raspberry Pi is the SPI master, the STM32 is the slave.
+ *          Both frames are exactly 24 bytes (multiple of 4 for 32-bit DMA transfers) and
+ *          4-byte aligned. All fields sit on their natural alignment, so no #pragma pack is
+ *          used (it would drop the struct alignment to 1, letting a DMA buffer land on an odd
+ *          address). Static asserts below fail the build if the layout ever drifts.
+ *          The Raspberry Pi is the SPI master, the STM32 is the slave.
  *
  *          Angle convention (matches the MuJoCo simulation used for training):
  *            - pendulum_angle: 0 = hanging straight down, +/-pi = upright.
@@ -17,6 +20,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <assert.h>   // static_assert (C11); a keyword in C++
+#include <stdalign.h>  // alignof (C11); a keyword in C++
 
 // Disable C++ name mangling
 #ifdef __cplusplus
@@ -76,7 +81,6 @@ extern "C" {
  * @brief Control frame sent from Raspberry Pi 5 (Master) to STM32 (Slave).
  * @note Fixed size: 24 bytes. All multi-byte fields are little-endian (native on both MCUs).
  */
-#pragma pack(push, 1) // Disable compiler padding; the layout below is the wire format
 typedef struct {
     /** @brief Frame synchronization delimiter, must be @ref SPI_SYNC_BYTE. */
     uint8_t  sync_byte;
@@ -96,7 +100,6 @@ typedef struct {
     /** @brief CRC-16-CCITT checksum calculated over the preceding 22 bytes. */
     uint16_t checksum;
 } ControlFrame;
-#pragma pack(pop)
 
 /**
  * @brief State feedback frame sent from STM32 (Slave) to Raspberry Pi 5 (Master).
@@ -104,7 +107,6 @@ typedef struct {
  * @note SPI is full-duplex: this frame is clocked out while the ControlFrame is clocked in,
  *       so it is prepared before that ControlFrame arrives.
  */
-#pragma pack(push, 1)
 typedef struct {
     /** @brief Frame synchronization delimiter, must be @ref SPI_SYNC_BYTE. */
     uint8_t  sync_byte;
@@ -134,16 +136,19 @@ typedef struct {
     /** @brief CRC-16-CCITT checksum calculated over the preceding 22 bytes. */
     uint16_t checksum;
 } FeedbackFrame;
-#pragma pack(pop)
 
-/* Compile-time layout verification (static_assert is the C++ spelling of _Static_assert) */
-#ifdef __cplusplus
+/* Compile-time layout verification: the struct IS the wire format and the DMA buffer.
+ * Natural alignment already yields 24 bytes with no padding; these fail the build if a
+ * field change ever inserts padding, moves the CRC, or lowers the alignment below 4. */
 static_assert(sizeof(ControlFrame) == SPI_FRAME_SIZE, "ControlFrame must be exactly 24 bytes");
+static_assert(offsetof(ControlFrame, target_velocity) == 4, "target_velocity must sit at byte 4");
+static_assert(offsetof(ControlFrame, checksum) == SPI_FRAME_SIZE - 2, "checksum must be the last 2 bytes");
+static_assert(alignof(ControlFrame) % 4 == 0, "ControlFrame must be 4-byte aligned for DMA");
+
 static_assert(sizeof(FeedbackFrame) == SPI_FRAME_SIZE, "FeedbackFrame must be exactly 24 bytes");
-#else
-_Static_assert(sizeof(ControlFrame) == SPI_FRAME_SIZE, "ControlFrame must be exactly 24 bytes");
-_Static_assert(sizeof(FeedbackFrame) == SPI_FRAME_SIZE, "FeedbackFrame must be exactly 24 bytes");
-#endif
+static_assert(offsetof(FeedbackFrame, pendulum_angle) == 4, "pendulum_angle must sit at byte 4");
+static_assert(offsetof(FeedbackFrame, checksum) == SPI_FRAME_SIZE - 2, "checksum must be the last 2 bytes");
+static_assert(alignof(FeedbackFrame) % 4 == 0, "FeedbackFrame must be 4-byte aligned for DMA");
 
 /* ========================================================================= */
 /* Utility Functions                                                         */
