@@ -28,6 +28,20 @@ PolicyControllerNode::PolicyControllerNode(const rclcpp::NodeOptions & options)
   RCLCPP_INFO(get_logger(), "PolicyControllerNode constructed (Unconfigured).");
 }
 
+PolicyControllerNode::~PolicyControllerNode()
+{
+  // Ctrl+C ends spin() without any lifecycle transition. A joinable std::thread destroyed
+  // here would call std::terminate, so stop and join the RT loop, then send the stop frame.
+  running_ = false;
+  if (rt_thread_.joinable()) {
+    rt_thread_.join();
+    ControlFrame stop;
+    FeedbackFrame ignored;
+    control_frame_make_stop(&stop, 0);
+    link_.transfer(stop, ignored);
+  }
+}
+
 CallbackReturn PolicyControllerNode::on_configure(const rclcpp_lifecycle::State & previous_state)
 {
   (void)previous_state;

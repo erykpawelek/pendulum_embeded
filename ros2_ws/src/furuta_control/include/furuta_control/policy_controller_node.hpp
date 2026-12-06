@@ -21,7 +21,7 @@ class PolicyControllerNode : public rclcpp_lifecycle::LifecycleNode
 public:
   // Explicit constructor accepting NodeOptions for parameter overrides and future composition
   explicit PolicyControllerNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
-  ~PolicyControllerNode() override = default;
+  ~PolicyControllerNode() override;
 
 protected:
   // Transition: Unconfigured -> Inactive (declare params, load ONNX model, create pubs/subs)
