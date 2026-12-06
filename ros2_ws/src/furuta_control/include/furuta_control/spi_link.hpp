@@ -22,6 +22,7 @@ public:
     unsigned trigger_line = 25;
   };
 
+  // Preventing copying and assignment
   SpiLink() = default;
   ~SpiLink() { close(); }
   SpiLink(const SpiLink &) = delete;
