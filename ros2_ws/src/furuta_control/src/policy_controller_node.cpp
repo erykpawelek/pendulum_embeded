@@ -16,6 +16,15 @@ PolicyControllerNode::PolicyControllerNode(const rclcpp::NodeOptions & options)
 : rclcpp_lifecycle::LifecycleNode("policy_controller_node", options)
 {
   // Keep the constructor lightweight; defer resource allocation to on_configure()
+  // Parameters are declared once here (they stay declared across configure/cleanup cycles)
+  declare_parameter("spi_device", link_cfg_.spi_device);
+  declare_parameter("spi_speed_hz", static_cast<int>(link_cfg_.spi_speed_hz));
+  declare_parameter("gpio_chip", link_cfg_.gpio_chip);
+  declare_parameter("trigger_line", static_cast<int>(link_cfg_.trigger_line));
+  declare_parameter("trigger_timeout_ms", trigger_timeout_ms_);
+  declare_parameter("rt_priority", rt_priority_);
+  declare_parameter("rt_cpu", rt_cpu_);
+
   RCLCPP_INFO(get_logger(), "PolicyControllerNode constructed (Unconfigured).");
 }
 
@@ -24,15 +33,13 @@ CallbackReturn PolicyControllerNode::on_configure(const rclcpp_lifecycle::State 
   (void)previous_state;
   RCLCPP_INFO(get_logger(), "Configuring PolicyControllerNode...");
 
-  link_cfg_.spi_device = declare_parameter("spi_device", link_cfg_.spi_device);
-  link_cfg_.spi_speed_hz = static_cast<uint32_t>(
-    declare_parameter("spi_speed_hz", static_cast<int>(link_cfg_.spi_speed_hz)));
-  link_cfg_.gpio_chip = declare_parameter("gpio_chip", link_cfg_.gpio_chip);
-  link_cfg_.trigger_line = static_cast<unsigned>(
-    declare_parameter("trigger_line", static_cast<int>(link_cfg_.trigger_line)));
-  trigger_timeout_ms_ = declare_parameter("trigger_timeout_ms", trigger_timeout_ms_);
-  rt_priority_ = declare_parameter("rt_priority", rt_priority_);
-  rt_cpu_ = declare_parameter("rt_cpu", rt_cpu_);
+  link_cfg_.spi_device = get_parameter("spi_device").as_string();
+  link_cfg_.spi_speed_hz = static_cast<uint32_t>(get_parameter("spi_speed_hz").as_int());
+  link_cfg_.gpio_chip = get_parameter("gpio_chip").as_string();
+  link_cfg_.trigger_line = static_cast<unsigned>(get_parameter("trigger_line").as_int());
+  trigger_timeout_ms_ = static_cast<int>(get_parameter("trigger_timeout_ms").as_int());
+  rt_priority_ = static_cast<int>(get_parameter("rt_priority").as_int());
+  rt_cpu_ = static_cast<int>(get_parameter("rt_cpu").as_int());
 
   std::string error;
   if (!link_.open(link_cfg_, error)) {
@@ -135,7 +142,10 @@ void PolicyControllerNode::rt_loop()
   while (running_) {
     int trig = link_.wait_trigger(trigger_timeout_ms_);
     if (trig == 0) {++trigger_timeouts_; continue;}
-    if (trig < 0) {break;}
+    if (trig < 0) {
+      RCLCPP_ERROR(get_logger(), "wait_trigger failed (%s): stopping RT loop", std::strerror(errno));
+      break;
+    }
 
     // Placeholder command: motor disabled, zero velocity. Policy output goes here later.
     std::memset(&tx, 0, sizeof(tx));
@@ -158,13 +168,24 @@ void PolicyControllerNode::publish_state()
 {
   if (!state_pub_ || !state_pub_->is_activated()) {return;}
 
+  // The RT loop ends by itself after a fatal link error: leave Active (on_deactivate joins
+  // the finished thread and sends the stop frame). Safe here: lifecycle transitions and this
+  // timer run on the same single-threaded executor, so they never interleave.
+  if (!running_) {
+    RCLCPP_ERROR(get_logger(), "RT loop stopped unexpectedly, deactivating node");
+    deactivate();
+    return;
+  }
+
   FeedbackFrame snap;
   uint32_t s0;
   uint32_t s1;
   do {
     s0 = seq_lock_.load(std::memory_order_acquire);
     snap = latest_;
-    s1 = seq_lock_.load(std::memory_order_acquire);
+    // Keeps the copy above from being reordered after the second counter read (ARM)
+    std::atomic_thread_fence(std::memory_order_acquire);
+    s1 = seq_lock_.load(std::memory_order_relaxed);
   } while (s0 != s1 || (s0 & 1u));
 
   std_msgs::msg::Float32MultiArray msg;
