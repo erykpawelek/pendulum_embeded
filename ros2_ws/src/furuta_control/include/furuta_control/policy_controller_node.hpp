@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <string>
 #include <thread>
 #include <cstdint>
 
@@ -9,6 +11,7 @@
 #include <std_msgs/msg/float32_multi_array.hpp>
 
 #include "furuta_control/shared_interface/spi_interface.h"
+#include "furuta_control/onnx_policy.hpp"
 #include "furuta_control/spi_link.hpp"
 
 namespace furuta_control
@@ -49,6 +52,13 @@ private:
   int trigger_timeout_ms_{50};
   int rt_priority_{80};
   int rt_cpu_{-1};
+
+  // Policy inference (runs inside the RT thread, right after each SPI exchange).
+  OnnxPolicy policy_;
+  std::string model_path_;
+  bool enable_motor_{false};          // false = dry run: policy runs, motor never enabled
+  float arm_limit_rad_{6.2831853f};   // |motor_position| above this latches an emergency stop
+  std::atomic<float> last_action_{0.0f};
 
   std::thread rt_thread_;
   std::atomic<bool> running_{false};

@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <memory>
 
@@ -24,6 +25,9 @@ PolicyControllerNode::PolicyControllerNode(const rclcpp::NodeOptions & options)
   declare_parameter("trigger_timeout_ms", trigger_timeout_ms_);
   declare_parameter("rt_priority", rt_priority_);
   declare_parameter("rt_cpu", rt_cpu_);
+  declare_parameter("model_path", std::string("models/furuta_policy.onnx"));
+  declare_parameter("enable_motor", false);
+  declare_parameter("arm_limit_rad", static_cast<double>(arm_limit_rad_));
 
   RCLCPP_INFO(get_logger(), "PolicyControllerNode constructed (Unconfigured).");
 }
@@ -54,8 +58,19 @@ CallbackReturn PolicyControllerNode::on_configure(const rclcpp_lifecycle::State 
   trigger_timeout_ms_ = static_cast<int>(get_parameter("trigger_timeout_ms").as_int());
   rt_priority_ = static_cast<int>(get_parameter("rt_priority").as_int());
   rt_cpu_ = static_cast<int>(get_parameter("rt_cpu").as_int());
+  model_path_ = get_parameter("model_path").as_string();
+  enable_motor_ = get_parameter("enable_motor").as_bool();
+  arm_limit_rad_ = static_cast<float>(get_parameter("arm_limit_rad").as_double());
 
   std::string error;
+  if (!policy_.load(model_path_, error)) {
+    RCLCPP_ERROR(get_logger(), "Loading ONNX model '%s' failed: %s", model_path_.c_str(),
+      error.c_str());
+    return CallbackReturn::FAILURE;
+  }
+  RCLCPP_INFO(get_logger(), "ONNX model loaded: %s (motor %s)", model_path_.c_str(),
+    enable_motor_ ? "ENABLED" : "disabled, dry run");
+
   if (!link_.open(link_cfg_, error)) {
     RCLCPP_ERROR(get_logger(), "SPI link open failed: %s", error.c_str());
     return CallbackReturn::FAILURE;
@@ -68,8 +83,6 @@ CallbackReturn PolicyControllerNode::on_configure(const rclcpp_lifecycle::State 
 
   state_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("state", 10);
   state_timer_ = create_wall_timer(std::chrono::milliseconds(20), [this]() {publish_state();});
-
-  // TODO: initialize ONNX Runtime session
 
   return CallbackReturn::SUCCESS;
 }
@@ -115,7 +128,6 @@ CallbackReturn PolicyControllerNode::on_cleanup(const rclcpp_lifecycle::State & 
   state_pub_.reset();
   link_.close();
   munlockall();
-  // TODO: release ONNX session memory
 
   return CallbackReturn::SUCCESS;
 }
@@ -153,6 +165,11 @@ void PolicyControllerNode::rt_loop()
   uint16_t seq = 0;
   ControlFrame tx;
   FeedbackFrame rx;
+  // Full duplex: the command sent in exchange k is computed from the feedback of exchange k-1.
+  // This is the same 1-step action delay the policy was trained with.
+  float cmd_vel = 0.0f;
+  bool cmd_enable = false;
+  bool estop = false;  // latched until the node leaves Active
   while (running_) {
     int trig = link_.wait_trigger(trigger_timeout_ms_);
     if (trig == 0) {++trigger_timeouts_; continue;}
@@ -161,19 +178,49 @@ void PolicyControllerNode::rt_loop()
       break;
     }
 
-    // Placeholder command: motor disabled, zero velocity. Policy output goes here later.
     std::memset(&tx, 0, sizeof(tx));
     tx.sequence_id = ++seq;
+    if (estop) {
+      tx.command_flags = CMD_FLAG_EMERGENCY_STOP;
+    } else if (cmd_enable) {
+      tx.command_flags = CMD_FLAG_ENABLE_MOTOR;
+      tx.target_velocity = cmd_vel;
+    }
     control_frame_seal(&tx);
 
     if (!link_.transfer(tx, rx) || !feedback_frame_is_valid(&rx)) {
       ++frames_bad_;
+      cmd_vel = 0.0f;  // never act on unknown state
+      cmd_enable = false;
       continue;
     }
     ++frames_ok_;
     seq_lock_.fetch_add(1, std::memory_order_acq_rel);  // odd = write in progress
     latest_ = rx;
-    seq_lock_.fetch_add(1, std::memory_order_acq_rel);  // even = stable
+    seq_lock_.fetch_add(1, std::memory_order_release);  // even = stable
+
+    // Software arm limit (the simulation terminates at |arm| > 2*pi; real cables do not like it)
+    if (std::fabs(rx.motor_position) > arm_limit_rad_ && !estop) {
+      estop = true;
+      RCLCPP_ERROR(get_logger(), "arm limit exceeded (%.2f rad): emergency stop latched",
+        rx.motor_position);
+    }
+
+    const bool healthy = (rx.status_flags & STATUS_FLAG_ENCODER_READY) &&
+      !(rx.status_flags & (STATUS_FLAG_FAULT | STATUS_FLAG_WATCHDOG_TRIPPED));
+
+    float action = 0.0f;
+    const std::array<float, OnnxPolicy::kObsDim> obs = {
+      std::sin(rx.pendulum_angle), std::cos(rx.pendulum_angle), rx.pendulum_velocity,
+      rx.motor_position, rx.motor_velocity};
+    if (!healthy || estop || !policy_.infer(obs, action)) {
+      action = 0.0f;
+      cmd_enable = false;
+    } else {
+      cmd_enable = enable_motor_;
+    }
+    cmd_vel = action;
+    last_action_.store(action, std::memory_order_relaxed);
   }
   running_ = false;
 }
@@ -203,14 +250,16 @@ void PolicyControllerNode::publish_state()
   } while (s0 != s1 || (s0 & 1u));
 
   std_msgs::msg::Float32MultiArray msg;
+  // [pendulum_angle, motor_position, pendulum_vel, motor_vel, policy_target_vel]
   msg.data = {snap.pendulum_angle, snap.motor_position, snap.pendulum_velocity,
-    snap.motor_velocity};
+    snap.motor_velocity, last_action_.load(std::memory_order_relaxed)};
   state_pub_->publish(msg);
 
   RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
-    "ok=%u bad=%u timeouts=%u status=0x%02x seq=%u pend=%.3f arm=%.3f",
+    "ok=%u bad=%u timeouts=%u status=0x%02x seq=%u pend=%.3f arm=%.3f act=%.2f",
     frames_ok_.load(), frames_bad_.load(), trigger_timeouts_.load(), snap.status_flags,
-    snap.sequence_id, snap.pendulum_angle, snap.motor_position);
+    snap.sequence_id, snap.pendulum_angle, snap.motor_position,
+    last_action_.load(std::memory_order_relaxed));
 }
 
 }  // namespace furuta_control
