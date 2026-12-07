@@ -60,6 +60,11 @@ private:
   float arm_limit_rad_{6.2831853f};   // |motor_position| above this latches an emergency stop
   std::atomic<float> last_action_{0.0f};
 
+  // Timing diagnostics (microseconds, running maxima since activation), written by the RT thread.
+  std::atomic<uint32_t> infer_max_us_{0};   // one policy_.infer() call
+  std::atomic<uint32_t> cycle_max_us_{0};   // trigger edge -> inference finished
+  std::atomic<uint32_t> period_max_us_{0};  // time between two trigger edges (expect ~20000)
+
   std::thread rt_thread_;
   std::atomic<bool> running_{false};
 

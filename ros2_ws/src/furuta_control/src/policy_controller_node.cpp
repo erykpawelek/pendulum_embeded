@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 
 #include <cerrno>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -170,6 +171,12 @@ void PolicyControllerNode::rt_loop()
   float cmd_vel = 0.0f;
   bool cmd_enable = false;
   bool estop = false;  // latched until the node leaves Active
+  using Clock = std::chrono::steady_clock;
+  const auto us = [](Clock::duration d) {
+      return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+    };
+  uint32_t infer_max = 0, cycle_max = 0, period_max = 0;
+  Clock::time_point prev_edge{};
   while (running_) {
     int trig = link_.wait_trigger(trigger_timeout_ms_);
     if (trig == 0) {++trigger_timeouts_; continue;}
@@ -177,6 +184,13 @@ void PolicyControllerNode::rt_loop()
       RCLCPP_ERROR(get_logger(), "wait_trigger failed (%s): stopping RT loop", std::strerror(errno));
       break;
     }
+
+    const auto t_edge = Clock::now();
+    if (prev_edge.time_since_epoch().count() != 0) {
+      period_max = std::max(period_max, us(t_edge - prev_edge));
+      period_max_us_.store(period_max, std::memory_order_relaxed);
+    }
+    prev_edge = t_edge;
 
     std::memset(&tx, 0, sizeof(tx));
     tx.sequence_id = ++seq;
@@ -213,7 +227,14 @@ void PolicyControllerNode::rt_loop()
     const std::array<float, OnnxPolicy::kObsDim> obs = {
       std::sin(rx.pendulum_angle), std::cos(rx.pendulum_angle), rx.pendulum_velocity,
       rx.motor_position, rx.motor_velocity};
-    if (!healthy || estop || !policy_.infer(obs, action)) {
+    const auto t_infer = Clock::now();
+    const bool infer_ok = healthy && !estop && policy_.infer(obs, action);
+    const auto t_done = Clock::now();
+    infer_max = std::max(infer_max, us(t_done - t_infer));
+    cycle_max = std::max(cycle_max, us(t_done - t_edge));
+    infer_max_us_.store(infer_max, std::memory_order_relaxed);
+    cycle_max_us_.store(cycle_max, std::memory_order_relaxed);
+    if (!infer_ok) {
       action = 0.0f;
       cmd_enable = false;
     } else {
@@ -256,10 +277,11 @@ void PolicyControllerNode::publish_state()
   state_pub_->publish(msg);
 
   RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
-    "ok=%u bad=%u timeouts=%u status=0x%02x seq=%u pend=%.3f arm=%.3f act=%.2f",
+    "ok=%u bad=%u timeouts=%u status=0x%02x seq=%u pend=%.3f arm=%.3f act=%.2f infer_max=%uus cycle_max=%uus period_max=%uus",
     frames_ok_.load(), frames_bad_.load(), trigger_timeouts_.load(), snap.status_flags,
     snap.sequence_id, snap.pendulum_angle, snap.motor_position,
-    last_action_.load(std::memory_order_relaxed));
+    last_action_.load(std::memory_order_relaxed), infer_max_us_.load(), cycle_max_us_.load(),
+    period_max_us_.load());
 }
 
 }  // namespace furuta_control
