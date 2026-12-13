@@ -9,7 +9,7 @@ int main(int argc, char ** argv)
 
   // SingleThreadedExecutor runs one callback at a time, so lifecycle transitions and
   // other ROS callbacks never execute concurrently (no locking needed between them).
-  // The hard real-time loop (SPI exchange + inference) will NOT run here: it gets its own
+  // The hard real-time loop (SPI exchange + inference) does NOT run here: it gets its own
   // dedicated thread started in on_activate(), so the executor can never delay it.
   rclcpp::executors::SingleThreadedExecutor executor;
   auto node = std::make_shared<furuta_control::PolicyControllerNode>();

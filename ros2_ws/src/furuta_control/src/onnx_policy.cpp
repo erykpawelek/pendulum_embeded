@@ -14,6 +14,7 @@ constexpr const char * kOutputName = "target_vel";
 bool OnnxPolicy::load(const std::string & model_path, std::string & error)
 {
   try {
+    // --- Session options: deterministic and RT friendly (one thread, no spinning)
     Ort::SessionOptions opts;
     opts.SetIntraOpNumThreads(1);
     opts.SetInterOpNumThreads(1);
@@ -24,6 +25,7 @@ bool OnnxPolicy::load(const std::string & model_path, std::string & error)
 
     session_ = std::make_unique<Ort::Session>(env_, model_path.c_str(), opts);
 
+    // --- Validate the model against the export contract (training/export_to_onnx.py)
     Ort::AllocatorWithDefaultOptions alloc;
     if (session_->GetInputCount() != 1 || session_->GetOutputCount() != 1) {
       error = "model must have exactly 1 input and 1 output";
@@ -68,7 +70,7 @@ bool OnnxPolicy::load(const std::string & model_path, std::string & error)
 
 bool OnnxPolicy::infer(const std::array<float, kObsDim> & obs, float & target_velocity)
 {
-  in_buf_ = obs;
+  in_buf_ = obs;  // tensors wrap in_buf_ / out_buf_, so copying here feeds the model
   const char * in_names[] = {kInputName};
   const char * out_names[] = {kOutputName};
   try {

@@ -23,6 +23,7 @@ bool SpiLink::open(const Config & cfg, std::string & error)
     error = "open " + cfg.spi_device + ": " + std::strerror(errno);
     return false;
   }
+  // --- SPI: mode 0, 8 bits per word, clock from config (must match the STM32 slave)
   uint8_t mode = SPI_MODE_0;
   uint8_t bits = 8;
   if (ioctl(spi_fd_, SPI_IOC_WR_MODE, &mode) < 0 ||
@@ -34,6 +35,7 @@ bool SpiLink::open(const Config & cfg, std::string & error)
     return false;
   }
 
+  // --- Trigger line: open the GPIO chip, request one input line with rising-edge events
   int chip_fd = ::open(cfg.gpio_chip.c_str(), O_RDWR | O_CLOEXEC);
   if (chip_fd < 0) {
     error = "open " + cfg.gpio_chip + ": " + std::strerror(errno);
@@ -68,6 +70,7 @@ void SpiLink::close()
 
 int SpiLink::wait_trigger(int timeout_ms)
 {
+  // Sleep in poll() until an edge event is readable (or timeout)
   pollfd pfd{line_fd_, POLLIN, 0};
   int rc = poll(&pfd, 1, timeout_ms);
   if (rc == 0) {return 0;}
@@ -86,6 +89,7 @@ int SpiLink::wait_trigger(int timeout_ms)
 
 bool SpiLink::transfer(const ControlFrame & tx, FeedbackFrame & rx)
 {
+  // Single spidev message: kernel toggles CS, clocks tx out and rx in simultaneously
   spi_ioc_transfer t;
   std::memset(&t, 0, sizeof(t));
   t.tx_buf = reinterpret_cast<uintptr_t>(&tx);
